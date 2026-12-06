@@ -50,6 +50,7 @@ func TestRegistryExposesDocumentedCatalog(t *testing.T) {
 		"kurwall_coordinator_clickhouse_query_errors_total":              {dto.MetricType_COUNTER, []string{"operation"}},
 		"kurwall_coordinator_clickhouse_query_rows_total":                {dto.MetricType_COUNTER, []string{"operation"}},
 		"kurwall_coordinator_postgres_up":                                {dto.MetricType_GAUGE, nil},
+		"kurwall_coordinator_clickhouse_up":                              {dto.MetricType_GAUGE, nil},
 		"kurwall_coordinator_postgres_pool_conns":                        {dto.MetricType_GAUGE, []string{"state"}},
 		"kurwall_coordinator_postgres_errors_total":                      {dto.MetricType_COUNTER, []string{"operation"}},
 		"kurwall_coordinator_agents_connected":                           {dto.MetricType_GAUGE, nil},
@@ -184,6 +185,53 @@ func TestPostgresPoolStatsAreLazy(t *testing.T) {
 	}
 }
 
+func TestHealthProbesRunAtScrapeTime(t *testing.T) {
+	m := New("test")
+	postgresCalls, clickhouseCalls := 0, 0
+	postgresUp, clickhouseUp := true, true
+	m.SetPostgresProbe(func() bool { postgresCalls++; return postgresUp })
+	m.SetClickHouseProbe(func() bool { clickhouseCalls++; return clickhouseUp })
+
+	if postgresCalls != 0 || clickhouseCalls != 0 {
+		t.Fatalf("probes ran before scrape: postgres=%d clickhouse=%d", postgresCalls, clickhouseCalls)
+	}
+
+	families := gather(t, m)
+	if got := gaugeValue(t, families["kurwall_coordinator_postgres_up"]); got != 1 {
+		t.Fatalf("postgres_up = %v, want 1", got)
+	}
+	if got := gaugeValue(t, families["kurwall_coordinator_clickhouse_up"]); got != 1 {
+		t.Fatalf("clickhouse_up = %v, want 1", got)
+	}
+	if postgresCalls != 1 || clickhouseCalls != 1 {
+		t.Fatalf("probe calls after scrape: postgres=%d clickhouse=%d, want 1 each", postgresCalls, clickhouseCalls)
+	}
+
+	postgresUp = false
+	clickhouseUp = false
+	families = gather(t, m)
+	if got := gaugeValue(t, families["kurwall_coordinator_postgres_up"]); got != 0 {
+		t.Fatalf("postgres_up after failure = %v, want 0", got)
+	}
+	if got := gaugeValue(t, families["kurwall_coordinator_clickhouse_up"]); got != 0 {
+		t.Fatalf("clickhouse_up after failure = %v, want 0", got)
+	}
+	if postgresCalls != 2 || clickhouseCalls != 2 {
+		t.Fatalf("probe calls after second scrape: postgres=%d clickhouse=%d, want 2 each", postgresCalls, clickhouseCalls)
+	}
+}
+
+func TestHealthProbesDefaultToZeroWithoutCallback(t *testing.T) {
+	m := New("test")
+	families := gather(t, m)
+	if got := gaugeValue(t, families["kurwall_coordinator_postgres_up"]); got != 0 {
+		t.Fatalf("postgres_up = %v, want 0 without probe", got)
+	}
+	if got := gaugeValue(t, families["kurwall_coordinator_clickhouse_up"]); got != 0 {
+		t.Fatalf("clickhouse_up = %v, want 0 without probe", got)
+	}
+}
+
 func TestHandlerBearerToken(t *testing.T) {
 	m := New("test")
 	server := httptest.NewServer(m.Handler("secret-token"))
@@ -237,7 +285,8 @@ func TestHandlerWithoutTokenIsOpen(t *testing.T) {
 func TestNilMetricsAreSafe(t *testing.T) {
 	var m *Metrics
 	m.SetPostgresPoolStats(func() PoolStat { return PoolStat{} })
-	m.SetPostgresUp(true)
+	m.SetPostgresProbe(nil)
+	m.SetClickHouseProbe(nil)
 	m.IncPostgresError("claim")
 	m.ObserveIngest("accepted", 1, time.Millisecond)
 	m.AddIngestEvents("flow", 1)
@@ -293,4 +342,20 @@ func counterValue(t *testing.T, counter interface{ Write(*dto.Metric) error }) f
 		t.Fatalf("metric is not a counter: %s", strings.TrimSpace(metric.String()))
 	}
 	return metric.GetCounter().GetValue()
+}
+
+func gaugeValue(t *testing.T, family *dto.MetricFamily) float64 {
+	t.Helper()
+	if family == nil {
+		t.Fatal("missing gauge family")
+	}
+	metrics := family.GetMetric()
+	if len(metrics) != 1 {
+		t.Fatalf("%s metrics = %d, want 1", family.GetName(), len(metrics))
+	}
+	gauge := metrics[0].GetGauge()
+	if gauge == nil {
+		t.Fatalf("%s is not a gauge", family.GetName())
+	}
+	return gauge.GetValue()
 }

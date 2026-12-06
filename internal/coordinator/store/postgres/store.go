@@ -21,7 +21,12 @@ type Store struct {
 	metrics *metrics.Metrics
 }
 
-// SetMetrics attaches coordinator metrics and the lazy pool stat callback.
+// postgresProbeTimeout bounds the scrape-time PostgreSQL ping so a hung pool
+// cannot stall a Prometheus scrape.
+const postgresProbeTimeout = 2 * time.Second
+
+// SetMetrics attaches coordinator metrics, the lazy pool stat callback and the
+// scrape-time PostgreSQL health probe.
 func (s *Store) SetMetrics(m *metrics.Metrics) {
 	s.metrics = m
 	if m == nil {
@@ -34,7 +39,11 @@ func (s *Store) SetMetrics(m *metrics.Metrics) {
 			Acquired: stat.AcquiredConns(), Max: stat.MaxConns(),
 		}
 	})
-	m.SetPostgresUp(true)
+	m.SetPostgresProbe(func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), postgresProbeTimeout)
+		defer cancel()
+		return s.pool.Ping(ctx) == nil
+	})
 }
 
 // Open connects to PostgreSQL and runs embedded Goose migrations.
@@ -84,10 +93,8 @@ func (s *Store) Health(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := s.pool.Ping(ctx); err != nil {
-		s.metrics.SetPostgresUp(false)
 		return apperr.Unavailable("POSTGRES_UNAVAILABLE", "postgres is unavailable", err)
 	}
-	s.metrics.SetPostgresUp(true)
 	return nil
 }
 

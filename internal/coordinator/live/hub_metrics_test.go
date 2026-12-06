@@ -36,6 +36,21 @@ func TestLiveClientGaugeTracksRegistrations(t *testing.T) {
 	}
 }
 
+func TestSlowClientDropIncrementsDroppedFrames(t *testing.T) {
+	metric := metrics.New("test")
+	hub := New(zerolog.Nop(), metric)
+
+	slow := &client{send: make(chan []byte)}
+	hub.register(slow)
+	// The unbuffered send channel has no reader, so broadcast takes the legacy
+	// slow-client drop path.
+	hub.broadcast([]byte(`{"type":"flow"}`))
+	if got := metricValue(t, metric.LiveDroppedFrames.WithLabelValues(streamKindLegacy)); got != 1 {
+		t.Fatalf("dropped frames = %v, want 1", got)
+	}
+	hub.unregister(slow)
+}
+
 func TestIssueTicketCounts(t *testing.T) {
 	metric := metrics.New("test")
 	hub := New(zerolog.Nop(), metric)

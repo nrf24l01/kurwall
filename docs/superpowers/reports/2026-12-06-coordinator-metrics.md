@@ -34,6 +34,8 @@ Status: implemented and verified.
 
 ### ClickHouse
 
+- `kurwall_coordinator_clickhouse_up` (gauge) — scraped by pinging ClickHouse
+  through `Store.Health` (3-second timeout)
 - `kurwall_coordinator_clickhouse_insert_duration_seconds` (histogram)
 - `kurwall_coordinator_clickhouse_insert_errors_total`
 - `kurwall_coordinator_clickhouse_rows_inserted_total{kind}`
@@ -44,7 +46,8 @@ Status: implemented and verified.
 
 ### PostgreSQL
 
-- `kurwall_coordinator_postgres_up` (gauge)
+- `kurwall_coordinator_postgres_up` (gauge) — scraped by pinging the pool with a
+  2-second timeout
 - `kurwall_coordinator_postgres_pool_conns{state}` — total, idle, acquired, max,
   read lazily through `pgxpool.Stat()` by a `GaugeFunc`
 - `kurwall_coordinator_postgres_errors_total{operation}` — claim, commit, release
@@ -111,10 +114,13 @@ tick.
   services, hubs and the HTTP router, creates the separate metrics server, and
   shuts it down with the other servers.
 - `internal/coordinator/store/postgres`: `SetMetrics` installs the scrape-time
-  pool stat callback and the initial `postgres_up` value; health checks update
-  it. Batch claim/commit/release errors increment the operation counter.
-- `internal/coordinator/store/clickhouse`: `SetMetrics` plus named-return
-  instrumentation for inserts and Flows/DNS/Blocks/Traffic/Stats queries.
+  pool stat callback and the scrape-time `postgres_up` ping probe (2-second
+  timeout); `Health` no longer writes the gauge. Batch claim/commit/release
+  errors increment the operation counter.
+- `internal/coordinator/store/clickhouse`: `SetMetrics` installs the
+  scrape-time `clickhouse_up` probe through `Store.Health` (3-second timeout),
+  plus named-return instrumentation for inserts and Flows/DNS/Blocks/Traffic/Stats
+  queries.
 - `internal/coordinator/service/events.go`: ingest result, batch size, duration,
   kind counters and stage errors. Persist-before-publish ordering is unchanged.
 - `internal/coordinator/grpcapi`: session register/replace/remove, disconnect
@@ -161,6 +167,8 @@ New tests:
     `user`
   - 404/empty route maps to `unmatched`
   - postgres pool callback is lazy and runs once per state at scrape time
+  - postgres and clickhouse health probes run once per scrape, follow the
+    callback result, and default to 0 without a probe
   - bearer token accept/wrong/missing/wrong-scheme and open mode
   - nil metrics receiver safety
   - ClickHouse insert/query counters, errors and rows
@@ -172,6 +180,12 @@ New tests:
   - matched route vs raw path, unmatched 404, missing/invalid auth, forbidden
 - `internal/coordinator/live/hub_metrics_test.go`
   - client gauge on register/unregister, ticket counter
+  - legacy slow-client broadcast drop increments
+    `kurwall_coordinator_live_dropped_frames_total{kind="legacy"}`
+- `internal/coordinator/grpcapi/hub_metrics_test.go`
+  - `kurwall_coordinator_agents_connected` on register, remove and `Close`
+  - `kurwall_coordinator_agent_session_overflow_total` through
+    `session.enqueue` on a full send buffer
 
 ## Deviations from the design
 
@@ -210,3 +224,61 @@ New tests:
   and the handler/auth behaviour is unit-tested.
 - `live_overflow_closes_total` and the `filtered` label need follow-up when the
   filtered dashboard stream and overflow-close behaviour land.
+
+## Fix round 1
+
+### `postgres_up` now probes at scrape time
+
+`kurwall_coordinator_postgres_up` was previously set only inside
+`postgres.Store.Health`, which runs on `GET /api/v1/health`. The Compose
+healthcheck uses `/ping` and Prometheus scrapes `/metrics`, so the gauge stayed
+at its initial value while PostgreSQL was healthy.
+
+The gauge is now a `prometheus.GaugeFunc`: it calls a probe installed by
+`Store.SetMetrics`, which pings the pool with a 2-second context timeout and
+reports `1`/`0`. The probe runs once per scrape, is lazy before the first
+scrape, has no polling goroutine, and is bounded by the timeout so a hung pool
+cannot stall a scrape indefinitely. `Store.Health` no longer writes the gauge.
+`SetPostgresUp` was removed because the probe is now the only source of truth;
+no remaining call sites needed it.
+
+### New `clickhouse_up` gauge
+
+`kurwall_coordinator_clickhouse_up` was added as a scrape-time `GaugeFunc`.
+`Store.SetMetrics` installs a probe that calls the existing
+`clickhouse.Store.Health` (3-second timeout). It is registered in the catalog,
+documented in `docs/configuration.md`, and appears in the ClickHouse section
+above.
+
+### Real-path counter confirmation
+
+These are wired on the production paths, not just the metrics API:
+
+- `IncLiveDroppedFrame("legacy")` runs in the `default` branch of
+  `live.Hub.broadcast` when a slow dashboard client's send buffer is full.
+  `TestSlowClientDropIncrementsDroppedFrames` drives `broadcast` with an
+  unread client and asserts the counter becomes 1.
+- `IncAgentSessionOverflow()` runs in `session.enqueue` when the non-blocking
+  send hits the `default` branch. `TestSessionEnqueueOverflowIncrementsCounter`
+  fills an unbuffered session, asserts `enqueue` returns false, the session is
+  closed, and the counter becomes 1.
+- `SetAgentsConnected` runs in `Hub.register`, `Hub.remove` and `Hub.Close`.
+  `TestAgentsConnectedTracksRegisterRemoveAndClose` asserts the gauge follows
+  1 → 2 → 1 → 0 through those methods.
+
+### Verification
+
+```text
+$ go test ./...
+# all packages: ok or [no test files]
+
+$ go vet ./...
+# no output
+
+$ gofmt -l .
+# no output
+
+$ CGO_ENABLED=0 go build -o /tmp/coordinator-check ./cmd/coordinator
+# exit 0
+```
+

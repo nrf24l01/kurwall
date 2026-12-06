@@ -49,6 +49,12 @@ When `metrics_token` is set, every `/metrics` request must send
 Leave it empty only when the listener is reachable solely from trusted hosts or
 a loopback-bound scraper.
 
+`kurwall_coordinator_postgres_up` and `kurwall_coordinator_clickhouse_up` are
+evaluated at scrape time: the coordinator pings PostgreSQL with a 2-second
+timeout and ClickHouse with a 3-second timeout, then reports `1` when reachable
+and `0` otherwise. A scrape therefore reflects the current dependency state
+instead of the last health-endpoint call.
+
 ### Separate web and gRPC endpoints
 
 The dashboard/API and the agent gRPC listener can use different external hosts.

@@ -21,8 +21,17 @@ type Store struct {
 	metrics *metrics.Metrics
 }
 
-// SetMetrics attaches coordinator metrics to the store.
-func (s *Store) SetMetrics(m *metrics.Metrics) { s.metrics = m }
+// SetMetrics attaches coordinator metrics and the scrape-time ClickHouse
+// health probe.
+func (s *Store) SetMetrics(m *metrics.Metrics) {
+	s.metrics = m
+	if m == nil {
+		return
+	}
+	m.SetClickHouseProbe(func() bool {
+		return s.Health(context.Background()) == nil
+	})
+}
 
 // Open applies the idempotent schema and returns a store bound to database.
 func Open(ctx context.Context, addr, database, username, password string, dialTimeout time.Duration) (*Store, error) {

@@ -48,7 +48,8 @@ type Metrics struct {
 	ClickHouseQueryErrors    *prometheus.CounterVec
 	ClickHouseQueryRows      *prometheus.CounterVec
 
-	PostgresUp     prometheus.Gauge
+	PostgresUp     prometheus.GaugeFunc
+	ClickHouseUp   prometheus.GaugeFunc
 	PostgresErrors *prometheus.CounterVec
 
 	AgentsConnected       prometheus.Gauge
@@ -84,6 +85,10 @@ type Metrics struct {
 
 	poolMu    sync.RWMutex
 	poolStats func() PoolStat
+
+	probeMu         sync.RWMutex
+	postgresProbe   func() bool
+	clickhouseProbe func() bool
 }
 
 // New creates and registers the coordinator metrics.
@@ -130,9 +135,6 @@ func New(version string) *Metrics {
 			Name: "kurwall_coordinator_clickhouse_query_rows_total", Help: "Rows returned from ClickHouse by operation.",
 		}, []string{"operation"}),
 
-		PostgresUp: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "kurwall_coordinator_postgres_up", Help: "1 when the last PostgreSQL health check succeeded.",
-		}),
 		PostgresErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "kurwall_coordinator_postgres_errors_total", Help: "PostgreSQL event batch errors by operation.",
 		}, []string{"operation"}),
@@ -225,11 +227,18 @@ func New(version string) *Metrics {
 		}),
 	}
 
+	m.PostgresUp = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "kurwall_coordinator_postgres_up", Help: "1 when a scrape-time PostgreSQL ping succeeds.",
+	}, func() float64 { return boolValue(m.postgresHealthy()) })
+	m.ClickHouseUp = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "kurwall_coordinator_clickhouse_up", Help: "1 when a scrape-time ClickHouse health check succeeds.",
+	}, func() float64 { return boolValue(m.clickhouseHealthy()) })
+
 	reg.MustRegister(
 		m.IngestBatches, m.IngestEvents, m.IngestBatchSize, m.IngestDuration, m.IngestErrors,
 		m.ClickHouseInsertDuration, m.ClickHouseInsertErrors, m.ClickHouseRowsInserted,
 		m.ClickHouseQueryDuration, m.ClickHouseQueryErrors, m.ClickHouseQueryRows,
-		m.PostgresUp, m.PostgresErrors,
+		m.PostgresUp, m.ClickHouseUp, m.PostgresErrors,
 		m.AgentsConnected, m.AgentSessions, m.AgentDisconnects, m.AgentSessionOverflow,
 		m.AgentHeartbeats, m.AgentPolicyAcks, m.PolicyPushDuration, m.SnapshotBuildDuration,
 		m.LiveClients, m.LiveFramesSent, m.LiveDroppedFrames, m.LiveOverflowCloses,
@@ -409,16 +418,57 @@ func (m *Metrics) ObserveClickHouseQuery(operation string, duration time.Duratio
 	}
 }
 
-// SetPostgresUp records the latest PostgreSQL health state.
-func (m *Metrics) SetPostgresUp(up bool) {
+// SetPostgresProbe installs the scrape-time PostgreSQL health callback. The
+// callback runs once per scrape and must return quickly.
+func (m *Metrics) SetPostgresProbe(fn func() bool) {
 	if m == nil {
 		return
 	}
-	if up {
-		m.PostgresUp.Set(1)
+	m.probeMu.Lock()
+	m.postgresProbe = fn
+	m.probeMu.Unlock()
+}
+
+// SetClickHouseProbe installs the scrape-time ClickHouse health callback. The
+// callback runs once per scrape and must return quickly.
+func (m *Metrics) SetClickHouseProbe(fn func() bool) {
+	if m == nil {
 		return
 	}
-	m.PostgresUp.Set(0)
+	m.probeMu.Lock()
+	m.clickhouseProbe = fn
+	m.probeMu.Unlock()
+}
+
+func (m *Metrics) postgresHealthy() bool {
+	return m.runProbe(true)
+}
+
+func (m *Metrics) clickhouseHealthy() bool {
+	return m.runProbe(false)
+}
+
+func (m *Metrics) runProbe(postgres bool) bool {
+	if m == nil {
+		return false
+	}
+	m.probeMu.RLock()
+	fn := m.postgresProbe
+	if !postgres {
+		fn = m.clickhouseProbe
+	}
+	m.probeMu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	return fn()
+}
+
+func boolValue(v bool) float64 {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // IncPostgresError counts an event batch storage error by operation.
