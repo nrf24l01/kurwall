@@ -4,6 +4,7 @@ package flow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"sync"
@@ -46,6 +47,21 @@ type state struct {
 	done       bool
 }
 
+// conntrackReadBuffer is the receive buffer requested on the conntrack
+// netlink socket. The kernel caps it at net.core.rmem_max, so raising that
+// sysctl is still required on busy hosts; this only stops the agent from
+// silently using the much smaller net.core.rmem_default.
+const conntrackReadBuffer = 4 << 20
+
+// conntrackEventBuffer decouples the netlink reader from flow enrichment so a
+// slow Docker lookup cannot make the kernel drop conntrack events.
+const conntrackEventBuffer = 4096
+
+const (
+	defaultSessionBackoff = time.Second
+	maxSessionBackoff     = 30 * time.Second
+)
+
 // Tracker listens to conntrack events.
 type Tracker struct {
 	registry   *inspect.Registry
@@ -56,6 +72,13 @@ type Tracker struct {
 	logger     zerolog.Logger
 	dumpEvery  time.Duration
 
+	// session runs one conntrack connection until it fails or ctx ends.
+	// It is a field so the restart supervisor can be tested without netlink.
+	session    func(context.Context) error
+	minBackoff time.Duration
+	maxBackoff time.Duration
+	resetAfter time.Duration
+
 	mu     sync.Mutex
 	active map[uint32]state
 }
@@ -65,32 +88,101 @@ func New(registry *inspect.Registry, containers Containers, local Local, emitter
 	if dumpEvery < 200*time.Millisecond {
 		dumpEvery = time.Second
 	}
-	return &Tracker{
+	t := &Tracker{
 		registry: registry, containers: containers, local: local,
 		emitter: emitter, metrics: m, logger: logger, dumpEvery: dumpEvery,
-		active: map[uint32]state{},
+		minBackoff: defaultSessionBackoff, maxBackoff: maxSessionBackoff,
+		resetAfter: time.Minute,
+		active:     map[uint32]state{},
+	}
+	t.session = t.runSession
+	return t
+}
+
+// Run supervises conntrack sessions until ctx is cancelled. Kernel netlink
+// errors such as ENOBUFS are fatal to a single listener, so the tracker must
+// reconnect instead of disabling connection history for the agent's lifetime.
+func (t *Tracker) Run(ctx context.Context) error {
+	backoff := t.minBackoff
+	for {
+		started := time.Now()
+		err := t.session(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err == nil {
+			err = errors.New("conntrack session ended")
+		}
+		// A session that ran for a while is not a crash loop: start the next
+		// retry promptly instead of keeping the escalated delay.
+		if t.resetAfter > 0 && time.Since(started) >= t.resetAfter {
+			backoff = t.minBackoff
+		}
+		t.logger.Error().Err(err).Dur("retry_in", backoff).
+			Msg("flow tracker stopped; restarting")
+		if !sleepCtx(ctx, backoff) {
+			return nil
+		}
+		if backoff < t.maxBackoff {
+			backoff *= 2
+			if backoff > t.maxBackoff {
+				backoff = t.maxBackoff
+			}
+		}
 	}
 }
 
-// Run consumes conntrack events until ctx is cancelled.
-func (t *Tracker) Run(ctx context.Context) error {
+// runSession consumes conntrack events for one connection until it fails.
+func (t *Tracker) runSession(ctx context.Context) error {
 	conn, err := conntrack.Dial(&netlink.Config{})
 	if err != nil {
 		return fmt.Errorf("dial conntrack: %w", err)
 	}
-	defer conn.Close()
+	// Until Listen starts a worker, a plain close is enough. After that the
+	// worker exists and must be drained while closing (see below).
+	workerStarted := false
+	defer func() {
+		if !workerStarted {
+			_ = conn.Close()
+		}
+	}()
+	if err := conn.SetReadBuffer(conntrackReadBuffer); err != nil {
+		t.logger.Warn().Err(err).Msg("could not enlarge conntrack receive buffer")
+	}
 
-	events := make(chan conntrack.Event, 512)
+	events := make(chan conntrack.Event, conntrackEventBuffer)
 	errCh, err := conn.Listen(events, 1, netfilter.GroupsCT)
 	if err != nil {
 		return fmt.Errorf("listen conntrack: %w", err)
 	}
+	workerStarted = true
+
+	// The netlink worker blocks while sending events or errors, and
+	// conntrack.Conn.Close waits for that worker. Drain both channels while
+	// closing, otherwise a full buffer during shutdown deadlocks the agent.
+	// This is registered first so it runs last, after the dump loop stops.
+	defer drainWhileClosing(func() error { return conn.Close() }, events, errCh)
+
 	dumpConn, err := conntrack.Dial(&netlink.Config{})
 	if err != nil {
 		return fmt.Errorf("dial conntrack accounting: %w", err)
 	}
-	defer dumpConn.Close()
-	go t.dumpLoop(ctx, dumpConn)
+
+	// The dump loop owns a separate socket and must stop with this session.
+	// Closing the socket unblocks an in-flight Dump so shutdown is prompt and
+	// a dead session cannot keep logging accounting errors forever.
+	dumpCtx, stopDump := context.WithCancel(ctx)
+	dumpDone := make(chan struct{})
+	go func() {
+		defer close(dumpDone)
+		t.dumpLoop(dumpCtx, dumpConn)
+	}()
+	defer func() {
+		stopDump()
+		_ = dumpConn.Close()
+		<-dumpDone
+	}()
+
 	t.logger.Info().Dur("snapshot_interval", t.dumpEvery).Msg("flow tracker started")
 	for {
 		select {
@@ -103,6 +195,39 @@ func (t *Tracker) Run(ctx context.Context) error {
 			return nil
 		case event := <-events:
 			t.handle(event)
+		}
+	}
+}
+
+// sleepCtx waits for d or ctx cancellation and reports whether the full wait
+// elapsed.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// drainWhileClosing closes the conntrack connection while consuming pending
+// events and errors. conntrack.Conn.Close blocks until its worker returns, and
+// that worker can be blocked sending on either channel, so both must be
+// drained or shutdown hangs.
+func drainWhileClosing(closeFn func() error, events <-chan conntrack.Event, errCh <-chan error) {
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = closeFn()
+	}()
+	for {
+		select {
+		case <-events:
+		case <-errCh:
+		case <-closed:
+			return
 		}
 	}
 }
@@ -265,7 +390,7 @@ func (t *Tracker) complete(f *conntrack.Flow, key inspect.Key, st state, seen bo
 // carry accounting counters, so a periodic dump supplies byte and packet
 // totals for completed flows.
 func (t *Tracker) dumpLoop(ctx context.Context, conn *conntrack.Conn) {
-	t.snapshot(conn)
+	t.snapshot(ctx, conn)
 	ticker := time.NewTicker(t.dumpEvery)
 	defer ticker.Stop()
 	for {
@@ -273,14 +398,18 @@ func (t *Tracker) dumpLoop(ctx context.Context, conn *conntrack.Conn) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			t.snapshot(conn)
+			t.snapshot(ctx, conn)
 		}
 	}
 }
 
-func (t *Tracker) snapshot(conn *conntrack.Conn) {
+func (t *Tracker) snapshot(ctx context.Context, conn *conntrack.Conn) {
 	flows, err := conn.Dump(nil)
 	if err != nil {
+		// Shutdown closes the socket to unblock Dump; that is not a failure.
+		if ctx.Err() != nil {
+			return
+		}
 		t.metrics.FlowDumpErrors.Inc()
 		t.logger.Warn().Err(err).Msg("conntrack accounting snapshot failed")
 		return

@@ -283,8 +283,10 @@ func (a *App) runBlockLog(ctx context.Context) error {
 
 func (a *App) runFlowTracker(ctx context.Context) error {
 	tracker := flow.New(a.registry, a.containers, a.local, a.collector, a.metrics, a.logger, a.cfg.Inspection.FlowDumpInterval)
+	// Run supervises and restarts conntrack sessions internally; it only
+	// returns once the context is cancelled.
 	if err := tracker.Run(ctx); err != nil {
-		a.logger.Error().Err(err).Msg("flow tracker stopped; connection history will be incomplete")
+		a.logger.Error().Err(err).Msg("flow tracker supervisor stopped")
 	}
 	return nil
 }

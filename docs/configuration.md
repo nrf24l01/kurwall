@@ -249,6 +249,14 @@ SQLite stores the outbox and the last applied policy snapshot.
 | `blocked_conn_ttl` | `5m` | How long blocked conntrack entries are remembered |
 | `flow_snapshot_interval` | `1s` | Conntrack accounting snapshot; at least `200ms` |
 
+Flow history requires kernel conntrack accounting. The agent requests a 4 MiB
+netlink receive buffer, but the kernel caps it at `net.core.rmem_max`, so busy
+proxies should raise it (for example `net.core.rmem_max=16777216`) and keep
+`net.netfilter.nf_conntrack_acct=1`. Without accounting the kernel reports zero
+bytes for every connection. If the conntrack listener fails anyway (for example
+`no buffer space available`), the agent now reconnects with backoff instead of
+disabling flow history until the next restart.
+
 ### `firewall`
 
 | Option | Default | Notes |
