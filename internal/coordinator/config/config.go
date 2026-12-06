@@ -33,6 +33,8 @@ type ServerConfig struct {
 	GRPCServerName string        `yaml:"grpc_server_name"`
 	AgentDistDir   string        `yaml:"agent_dist_dir"`
 	EnrollmentDir  string        `yaml:"enrollment_dir"`
+	MetricsAddr    string        `yaml:"metrics_addr"`
+	MetricsToken   string        `yaml:"metrics_token"`
 	ReadTimeout    time.Duration `yaml:"read_timeout"`
 	IdleTimeout    time.Duration `yaml:"idle_timeout"`
 }
@@ -118,6 +120,7 @@ func Default() Config {
 			WebStaticDir:   "./web/dist",
 			AgentDistDir:   "./agent-dist",
 			EnrollmentDir:  "/var/lib/kurwall/enrollment",
+			MetricsAddr:    ":9100",
 			GRPCServerName: "kurwall-coordinator",
 			ReadTimeout:    30 * time.Second,
 			IdleTimeout:    120 * time.Second,
@@ -215,6 +218,8 @@ func applyEnv(cfg *Config) {
 	setString(&cfg.Server.GRPCServerName, "KURWALL_GRPC_SERVER_NAME")
 	setString(&cfg.Server.AgentDistDir, "KURWALL_AGENT_DIST_DIR")
 	setString(&cfg.Server.EnrollmentDir, "KURWALL_ENROLLMENT_DIR")
+	setStringAllowEmpty(&cfg.Server.MetricsAddr, "KURWALL_METRICS_ADDR")
+	setString(&cfg.Server.MetricsToken, "KURWALL_METRICS_TOKEN")
 
 	setString(&cfg.Postgres.Host, "POSTGRES_HOST")
 	setInt(&cfg.Postgres.Port, "POSTGRES_PORT")
@@ -244,6 +249,14 @@ func applyEnv(cfg *Config) {
 func setString(dst *string, key string) {
 	if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
 		*dst = v
+	}
+}
+
+// setStringAllowEmpty lets an explicitly empty environment value disable a
+// feature whose empty value is meaningful.
+func setStringAllowEmpty(dst *string, key string) {
+	if v, ok := os.LookupEnv(key); ok {
+		*dst = strings.TrimSpace(v)
 	}
 }
 

@@ -28,12 +28,26 @@ Durations use Go duration syntax: `500ms`, `30s`, `5m`, `12h`, `168h`.
 | `grpc_server_name` | `kurwall-coordinator` | `KURWALL_GRPC_SERVER_NAME` | TLS name agents verify for gRPC |
 | `agent_dist_dir` | `./agent-dist` | `KURWALL_AGENT_DIST_DIR` | Directory served at `/agent`; container uses `/app/agent-dist` |
 | `enrollment_dir` | `/var/lib/kurwall/enrollment` | `KURWALL_ENROLLMENT_DIR` | Persistent enrollment CA directory |
+| `metrics_addr` | `:9100` | `KURWALL_METRICS_ADDR` | Prometheus listen address; empty disables metrics |
+| `metrics_token` | empty | `KURWALL_METRICS_TOKEN` | Optional bearer token required by `/metrics` |
 | `read_timeout` | `30s` | — | HTTP read timeout |
 | `idle_timeout` | `120s` | — | HTTP idle timeout |
 
 `public_url` should be the HTTPS origin users and nodes can reach, for example
 `https://kurwall.example.com`. Setting it to HTTPS also marks session cookies
 `Secure` (when the reverse proxy forwards `X-Forwarded-Proto: https`).
+
+### Prometheus metrics
+
+The coordinator serves Prometheus metrics on its own listener, separate from the
+dashboard/API router. The default `metrics_addr` is `":9100"`; set it to an empty
+string to disable the listener. The standalone Compose file publishes it only on
+the host loopback interface as `127.0.0.1:9100`.
+
+When `metrics_token` is set, every `/metrics` request must send
+`Authorization: Bearer <token>` and receives `401 Unauthorized` otherwise.
+Leave it empty only when the listener is reachable solely from trusted hosts or
+a loopback-bound scraper.
 
 ### Separate web and gRPC endpoints
 

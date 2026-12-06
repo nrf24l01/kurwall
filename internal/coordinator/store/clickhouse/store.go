@@ -10,6 +10,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 	"github.com/kurwall/kurwall/migrations"
 )
 
@@ -17,7 +18,11 @@ import (
 type Store struct {
 	conn    driver.Conn
 	timeout time.Duration
+	metrics *metrics.Metrics
 }
+
+// SetMetrics attaches coordinator metrics to the store.
+func (s *Store) SetMetrics(m *metrics.Metrics) { s.metrics = m }
 
 // Open applies the idempotent schema and returns a store bound to database.
 func Open(ctx context.Context, addr, database, username, password string, dialTimeout time.Duration) (*Store, error) {

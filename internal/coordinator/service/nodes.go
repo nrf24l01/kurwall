@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kurwall/kurwall/internal/coordinator/domain"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 	"github.com/kurwall/kurwall/internal/platform/apperr"
 	"github.com/kurwall/kurwall/internal/platform/ruleutil"
 )
@@ -24,17 +25,42 @@ type Nodes struct {
 	repo     domain.Repository
 	notifier Notifier
 	settings domain.AgentSettings
+	metrics  *metrics.Metrics
 }
 
 // NewNodes builds the node service.
-func NewNodes(repo domain.Repository, notifier Notifier, settings domain.AgentSettings) *Nodes {
-	return &Nodes{repo: repo, notifier: notifier, settings: settings}
+func NewNodes(repo domain.Repository, notifier Notifier, settings domain.AgentSettings, metric ...*metrics.Metrics) *Nodes {
+	var m *metrics.Metrics
+	if len(metric) > 0 {
+		m = metric[0]
+	}
+	return &Nodes{repo: repo, notifier: notifier, settings: settings, metrics: m}
 }
 
 // Register upserts the node reported by a connecting agent.
 func (s *Nodes) Register(ctx context.Context, hello domain.Hello) (domain.Node, error) {
 	now := time.Now().UTC()
-	return s.repo.UpsertNode(ctx, hello, domain.NodeStatusOnline, now)
+	node, err := s.repo.UpsertNode(ctx, hello, domain.NodeStatusOnline, now)
+	if err == nil {
+		s.RefreshNodeGauges(ctx)
+	}
+	return node, err
+}
+
+// RefreshNodeGauges rebuilds the node status gauges from the repository.
+func (s *Nodes) RefreshNodeGauges(ctx context.Context) {
+	if s.metrics == nil || s.repo == nil {
+		return
+	}
+	nodes, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return
+	}
+	counts := make(map[string]int, 3)
+	for _, node := range nodes {
+		counts[node.Status]++
+	}
+	s.metrics.SetNodeCounts(counts)
 }
 
 // Touch records a live heartbeat.
@@ -49,7 +75,11 @@ func (s *Nodes) SetPolicyVersion(ctx context.Context, nodeID string, version int
 
 // Disconnect marks a node offline, keeping its last-seen timestamp.
 func (s *Nodes) Disconnect(ctx context.Context, nodeID string) error {
-	return s.repo.SetNodeStatus(ctx, nodeID, domain.NodeStatusOffline, nil)
+	err := s.repo.SetNodeStatus(ctx, nodeID, domain.NodeStatusOffline, nil)
+	if err == nil {
+		s.RefreshNodeGauges(ctx)
+	}
+	return err
 }
 
 // List returns all nodes.
@@ -153,11 +183,14 @@ func (s *Nodes) ScheduleMaintenance(ctx context.Context, offlineAfter, dedupRete
 			return
 		case now := <-ticker.C:
 			if _, err := s.repo.MarkStaleOffline(ctx, now.Add(-offlineAfter)); err != nil {
+				s.metrics.IncNodeMaintenanceError()
 				logger(err)
 			}
 			if _, err := s.repo.CleanupBatches(ctx, now.Add(-dedupRetention)); err != nil {
+				s.metrics.IncNodeMaintenanceError()
 				logger(err)
 			}
+			s.RefreshNodeGauges(ctx)
 		}
 	}
 }

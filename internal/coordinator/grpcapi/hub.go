@@ -9,6 +9,7 @@ import (
 
 	"github.com/kurwall/kurwall/gen/kurwall/v1"
 	"github.com/kurwall/kurwall/internal/coordinator/domain"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 )
 
 // SnapshotLoader builds a node-specific policy snapshot.
@@ -20,13 +21,15 @@ type Hub struct {
 	sessions map[string]*session
 	load     SnapshotLoader
 	logger   zerolog.Logger
+	metrics  *metrics.Metrics
 }
 
 type session struct {
-	nodeID string
-	out    chan *kurwallv1.CoordinatorResponse
-	done   chan struct{}
-	once   sync.Once
+	nodeID  string
+	out     chan *kurwallv1.CoordinatorResponse
+	done    chan struct{}
+	once    sync.Once
+	metrics *metrics.Metrics
 }
 
 func (s *session) close() {
@@ -42,30 +45,41 @@ func (s *session) enqueue(msg *kurwallv1.CoordinatorResponse) bool {
 	case <-s.done:
 		return false
 	default:
+		s.metrics.IncAgentSessionOverflow()
 		s.close()
 		return false
 	}
 }
 
 // NewHub creates an empty session hub.
-func NewHub(load SnapshotLoader, logger zerolog.Logger) *Hub {
-	return &Hub{sessions: map[string]*session{}, load: load, logger: logger}
+func NewHub(load SnapshotLoader, logger zerolog.Logger, metric ...*metrics.Metrics) *Hub {
+	var m *metrics.Metrics
+	if len(metric) > 0 {
+		m = metric[0]
+	}
+	return &Hub{sessions: map[string]*session{}, load: load, logger: logger, metrics: m}
 }
 
 // register installs a new session, closing any previous session for the node.
 func (h *Hub) register(nodeID string) *session {
 	sess := &session{
-		nodeID: nodeID,
-		out:    make(chan *kurwallv1.CoordinatorResponse, 32),
-		done:   make(chan struct{}),
+		nodeID:  nodeID,
+		out:     make(chan *kurwallv1.CoordinatorResponse, 32),
+		done:    make(chan struct{}),
+		metrics: h.metrics,
 	}
 	h.mu.Lock()
 	old := h.sessions[nodeID]
 	h.sessions[nodeID] = sess
+	connected := len(h.sessions)
 	h.mu.Unlock()
 	if old != nil {
+		h.metrics.IncAgentSession("replaced")
 		old.close()
+	} else {
+		h.metrics.IncAgentSession("new")
 	}
+	h.metrics.SetAgentsConnected(connected)
 	return sess
 }
 
@@ -78,6 +92,7 @@ func (h *Hub) remove(nodeID string, sess *session) bool {
 	}
 	delete(h.sessions, nodeID)
 	sess.close()
+	h.metrics.SetAgentsConnected(len(h.sessions))
 	return true
 }
 
@@ -99,16 +114,24 @@ func (h *Hub) PushPolicy(ctx context.Context, nodeIDs []string) {
 }
 
 func (h *Hub) pushOne(nodeID string, sess *session) {
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	snap, err := h.load(ctx, nodeID)
 	if err != nil {
+		h.metrics.ObserveSnapshotBuild(time.Since(started), "error")
+		h.metrics.ObservePolicyPush(time.Since(started), "error")
 		h.logger.Error().Err(err).Str("node_id", nodeID).Msg("failed to build policy snapshot for push")
 		return
 	}
-	sess.enqueue(&kurwallv1.CoordinatorResponse{
+	h.metrics.ObserveSnapshotBuild(time.Since(started), "ok")
+	if !sess.enqueue(&kurwallv1.CoordinatorResponse{
 		Payload: &kurwallv1.CoordinatorResponse_Policy{Policy: SnapshotToProto(snap)},
-	})
+	}) {
+		h.metrics.ObservePolicyPush(time.Since(started), "error")
+		return
+	}
+	h.metrics.ObservePolicyPush(time.Since(started), "ok")
 }
 
 // Close shuts down all sessions.
@@ -119,4 +142,5 @@ func (h *Hub) Close() {
 		sess.close()
 		delete(h.sessions, id)
 	}
+	h.metrics.SetAgentsConnected(0)
 }

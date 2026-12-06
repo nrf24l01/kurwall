@@ -5,13 +5,17 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"time"
 
 	"github.com/kurwall/kurwall/internal/coordinator/domain"
 	"github.com/kurwall/kurwall/internal/platform/apperr"
 )
 
 // InsertBatch writes a mixed event batch into the three event tables.
-func (s *Store) InsertBatch(ctx context.Context, nodeID string, events []domain.Event) error {
+func (s *Store) InsertBatch(ctx context.Context, nodeID string, events []domain.Event) (err error) {
+	started := time.Now()
+	defer func() { s.metrics.ObserveClickHouseInsert(time.Since(started), err) }()
+
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -59,6 +63,7 @@ func (s *Store) InsertBatch(ctx context.Context, nodeID string, events []domain.
 		if err := batch.Send(); err != nil {
 			return apperr.Internal("insert flows", err)
 		}
+		s.metrics.AddClickHouseRowsInserted("flow", flowCount)
 	}
 
 	if dnsCount > 0 {
@@ -83,6 +88,7 @@ func (s *Store) InsertBatch(ctx context.Context, nodeID string, events []domain.
 		if err := batch.Send(); err != nil {
 			return apperr.Internal("insert dns events", err)
 		}
+		s.metrics.AddClickHouseRowsInserted("dns", dnsCount)
 	}
 
 	if blockCount > 0 {
@@ -107,6 +113,7 @@ func (s *Store) InsertBatch(ctx context.Context, nodeID string, events []domain.
 		if err := batch.Send(); err != nil {
 			return apperr.Internal("insert block events", err)
 		}
+		s.metrics.AddClickHouseRowsInserted("block", blockCount)
 	}
 	return nil
 }

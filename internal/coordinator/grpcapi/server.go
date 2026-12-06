@@ -3,6 +3,7 @@ package grpcapi
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/kurwall/kurwall/gen/kurwall/v1"
 	"github.com/kurwall/kurwall/internal/coordinator/domain"
 	"github.com/kurwall/kurwall/internal/coordinator/live"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 	"github.com/kurwall/kurwall/internal/coordinator/service"
 	"github.com/kurwall/kurwall/internal/platform/apperr"
 )
@@ -29,13 +31,18 @@ type Server struct {
 	live       *live.Hub
 	logger     zerolog.Logger
 	trustHello bool
+	metrics    *metrics.Metrics
 }
 
 // NewServer builds the gRPC service. trustHello must only be enabled when TLS
 // is disabled for local development, where no client certificate identity
 // exists.
-func NewServer(nodes *service.Nodes, events *service.Events, hub *Hub, liveHub *live.Hub, logger zerolog.Logger, trustHello bool) *Server {
-	return &Server{nodes: nodes, events: events, hub: hub, live: liveHub, logger: logger, trustHello: trustHello}
+func NewServer(nodes *service.Nodes, events *service.Events, hub *Hub, liveHub *live.Hub, logger zerolog.Logger, trustHello bool, metric ...*metrics.Metrics) *Server {
+	var m *metrics.Metrics
+	if len(metric) > 0 {
+		m = metric[0]
+	}
+	return &Server{nodes: nodes, events: events, hub: hub, live: liveHub, logger: logger, trustHello: trustHello, metrics: m}
 }
 
 type recvResult struct {
@@ -80,9 +87,11 @@ func (s *Server) Connect(stream kurwallv1.CoordinatorService_ConnectServer) erro
 	}
 
 	sess := s.hub.register(nodeID)
+	disconnectReason := "stream_closed"
 	defer func() {
 		current := s.hub.remove(nodeID, sess)
 		sess.close()
+		s.metrics.IncAgentDisconnect(disconnectReason)
 		if current {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -96,11 +105,14 @@ func (s *Server) Connect(stream kurwallv1.CoordinatorService_ConnectServer) erro
 		}
 	}()
 
+	snapshotStarted := time.Now()
 	snapshot, err := s.nodes.Snapshot(ctx, nodeID)
 	if err != nil {
+		s.metrics.ObserveSnapshotBuild(time.Since(snapshotStarted), "error")
 		logger.Error().Err(err).Msg("failed to build initial policy snapshot")
 		return status.Error(codes.Unavailable, "policy snapshot unavailable")
 	}
+	s.metrics.ObserveSnapshotBuild(time.Since(snapshotStarted), "ok")
 
 	sess.enqueue(&kurwallv1.CoordinatorResponse{
 		Payload: &kurwallv1.CoordinatorResponse_Welcome{Welcome: &kurwallv1.ServerWelcome{
@@ -154,12 +166,14 @@ func (s *Server) Connect(stream kurwallv1.CoordinatorService_ConnectServer) erro
 			return nil
 		case err := <-writeErr:
 			if err != nil && !errors.Is(err, context.Canceled) {
+				disconnectReason = "write_error"
 				logger.Debug().Err(err).Msg("agent stream write ended")
 			}
 			return nil
 		case result := <-recvCh:
 			if result.err != nil {
-				if !errors.Is(result.err, context.Canceled) {
+				if !errors.Is(result.err, context.Canceled) && !errors.Is(result.err, io.EOF) {
+					disconnectReason = "error"
 					logger.Debug().Err(result.err).Msg("agent stream read ended")
 				}
 				return nil
@@ -174,6 +188,7 @@ func (s *Server) handle(ctx context.Context, nodeID string, sess *session, req *
 	case *kurwallv1.AgentRequest_Hello:
 		logger.Debug().Msg("duplicate hello ignored")
 	case *kurwallv1.AgentRequest_Heartbeat:
+		s.metrics.IncAgentHeartbeat()
 		hb := payload.Heartbeat
 		if err := s.nodes.Touch(ctx, nodeID); err != nil {
 			logger.Warn().Err(err).Msg("failed to record heartbeat")
@@ -186,11 +201,13 @@ func (s *Server) handle(ctx context.Context, nodeID string, sess *session, req *
 	case *kurwallv1.AgentRequest_PolicyAck:
 		ack := payload.PolicyAck
 		if ack.GetSuccess() {
+			s.metrics.IncAgentPolicyAck("applied")
 			if err := s.nodes.SetPolicyVersion(ctx, nodeID, ack.GetVersion()); err != nil {
 				logger.Warn().Err(err).Msg("failed to record policy acknowledgement")
 			}
 			logger.Info().Int64("policy_version", ack.GetVersion()).Msg("agent applied policy")
 		} else {
+			s.metrics.IncAgentPolicyAck("failed")
 			logger.Error().Str("error", ack.GetError()).Int64("policy_version", ack.GetVersion()).Msg("agent failed to apply policy")
 		}
 	case *kurwallv1.AgentRequest_Events:

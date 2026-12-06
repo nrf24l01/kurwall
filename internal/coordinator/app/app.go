@@ -25,6 +25,7 @@ import (
 	"github.com/kurwall/kurwall/internal/coordinator/grpcapi"
 	"github.com/kurwall/kurwall/internal/coordinator/httpapi"
 	"github.com/kurwall/kurwall/internal/coordinator/live"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 	"github.com/kurwall/kurwall/internal/coordinator/service"
 	"github.com/kurwall/kurwall/internal/coordinator/store/clickhouse"
 	"github.com/kurwall/kurwall/internal/coordinator/store/postgres"
@@ -34,33 +35,37 @@ import (
 
 // App owns all coordinator resources.
 type App struct {
-	cfg     config.Config
-	logger  zerolog.Logger
-	pg      *postgres.Store
-	ch      *clickhouse.Store
-	nodes   *service.Nodes
-	events  *service.Events
-	asn     *service.ASN
-	hub     *grpcapi.Hub
-	httpSrv *http.Server
-	grpcSrv *grpc.Server
-	grpcLis net.Listener
+	cfg        config.Config
+	logger     zerolog.Logger
+	pg         *postgres.Store
+	ch         *clickhouse.Store
+	nodes      *service.Nodes
+	events     *service.Events
+	asn        *service.ASN
+	hub        *grpcapi.Hub
+	httpSrv    *http.Server
+	metricsSrv *http.Server
+	grpcSrv    *grpc.Server
+	grpcLis    net.Listener
 }
 
 // New initializes dependencies and binds listeners so startup fails fast.
 func New(ctx context.Context, cfg config.Config, logger zerolog.Logger) (*App, error) {
 	logger.Info().Str("build", version.String()).Msg("starting coordinator")
+	metric := metrics.New(version.Version)
 
 	pg, err := postgres.Open(ctx, cfg.Postgres.DSN(), cfg.Postgres.MaxConns)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
+	pg.SetMetrics(metric)
 	ch, err := clickhouse.Open(ctx, cfg.ClickHouse.Addr, cfg.ClickHouse.Database,
 		cfg.ClickHouse.Username, cfg.ClickHouse.Password, cfg.ClickHouse.DialTimeout)
 	if err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("clickhouse: %w", err)
 	}
+	ch.SetMetrics(metric)
 
 	settings := domain.AgentSettings{
 		TLSInspectorPorts: cfg.Agent.TLSInspectorPorts,
@@ -71,11 +76,12 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger) (*App, e
 	}
 
 	var nodes *service.Nodes
-	liveHub := live.New(logger)
+	liveHub := live.New(logger, metric)
 	hub := grpcapi.NewHub(func(ctx context.Context, nodeID string) (domain.Snapshot, error) {
 		return nodes.Snapshot(ctx, nodeID)
-	}, logger)
-	nodes = service.NewNodes(pg, hub, settings)
+	}, logger, metric)
+	nodes = service.NewNodes(pg, hub, settings, metric)
+	nodes.RefreshNodeGauges(ctx)
 	var asnResolver *asn.Resolver
 	var asnCatalog *asn.Catalog
 	if cfg.ASN.Enabled {
@@ -87,9 +93,9 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger) (*App, e
 	asnService := service.NewASN(pg, asnResolver, asnCatalog, hub, logger, service.ASNSettings{
 		Enabled: cfg.ASN.Enabled, TTL: cfg.ASN.RefreshInterval, Retry: cfg.ASN.RetryInterval,
 		Catalog: cfg.ASN.CatalogEnabled, CatalogTTL: cfg.ASN.CatalogRefresh, CatalogRetry: cfg.ASN.CatalogRetry,
-	})
+	}, metric)
 	policies := service.NewPolicies(pg, hub, asnService)
-	events := service.NewEvents(pg, ch, ch, liveHub, cfg.Ingest.MaxBatchEvents, cfg.Ingest.DedupTimeout)
+	events := service.NewEvents(pg, ch, ch, liveHub, cfg.Ingest.MaxBatchEvents, cfg.Ingest.DedupTimeout, metric)
 	authService := service.NewAuth(pg, cfg.Auth.APIToken, logger)
 
 	var deployService *service.Deploy
@@ -144,7 +150,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger) (*App, e
 	}
 
 	grpcSrv := grpc.NewServer(grpcOpts...)
-	kurwallv1.RegisterCoordinatorServiceServer(grpcSrv, grpcapi.NewServer(nodes, events, hub, liveHub, logger, trustHello))
+	kurwallv1.RegisterCoordinatorServiceServer(grpcSrv, grpcapi.NewServer(nodes, events, hub, liveHub, logger, trustHello, metric))
 
 	router := httpapi.New(httpapi.Deps{
 		Nodes: nodes, Policies: policies, Events: events, ASN: asnService, Live: liveHub,
@@ -153,7 +159,7 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger) (*App, e
 		PublicURL: cfg.Server.PublicURL, GRPCPublicAddr: cfg.Server.GRPCPublicAddr,
 		GRPCServerName: cfg.Server.GRPCServerName, GRPCAddr: cfg.Server.GRPCAddr, AgentDistDir: cfg.Server.AgentDistDir,
 		AgentCAFile: cfg.TLS.CAFile,
-		DBHealth:    pg.Health, Logger: logger,
+		DBHealth:    pg.Health, Logger: logger, Metrics: metric,
 	})
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.HTTPAddr,
@@ -163,21 +169,38 @@ func New(ctx context.Context, cfg config.Config, logger zerolog.Logger) (*App, e
 		IdleTimeout:       cfg.Server.IdleTimeout,
 	}
 
+	var metricsSrv *http.Server
+	if cfg.Server.MetricsAddr != "" {
+		metricsSrv = &http.Server{
+			Addr:              cfg.Server.MetricsAddr,
+			Handler:           metric.Handler(cfg.Server.MetricsToken),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+	}
+
 	return &App{
 		cfg: cfg, logger: logger, pg: pg, ch: ch, nodes: nodes, events: events, asn: asnService, hub: hub,
-		httpSrv: httpSrv, grpcSrv: grpcSrv, grpcLis: grpcLis,
+		httpSrv: httpSrv, metricsSrv: metricsSrv, grpcSrv: grpcSrv, grpcLis: grpcLis,
 	}, nil
 }
 
 // Run serves HTTP and gRPC until ctx is cancelled.
 func (a *App) Run(ctx context.Context) error {
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		a.logger.Info().Str("addr", a.cfg.Server.HTTPAddr).Msg("http api listening")
 		if err := a.httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
 	}()
+	if a.metricsSrv != nil {
+		go func() {
+			a.logger.Info().Str("addr", a.cfg.Server.MetricsAddr).Msg("metrics listening")
+			if err := a.metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("metrics server: %w", err)
+			}
+		}()
+	}
 	go func() {
 		a.logger.Info().Str("addr", a.cfg.Server.GRPCAddr).Msg("grpc api listening")
 		if err := a.grpcSrv.Serve(a.grpcLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -208,6 +231,11 @@ func (a *App) shutdown() {
 	defer cancel()
 	if err := a.httpSrv.Shutdown(ctx); err != nil {
 		a.logger.Warn().Err(err).Msg("http shutdown incomplete")
+	}
+	if a.metricsSrv != nil {
+		if err := a.metricsSrv.Shutdown(ctx); err != nil {
+			a.logger.Warn().Err(err).Msg("metrics shutdown incomplete")
+		}
 	}
 
 	a.hub.Close()

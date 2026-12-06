@@ -10,6 +10,7 @@ import (
 
 	"github.com/kurwall/kurwall/gen/kurwall/v1"
 	"github.com/kurwall/kurwall/internal/coordinator/domain"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 	"github.com/kurwall/kurwall/internal/platform/apperr"
 	"github.com/kurwall/kurwall/internal/platform/id"
 )
@@ -36,28 +37,41 @@ type Events struct {
 	publisher    EventPublisher
 	maxBatch     int
 	dedupTimeout time.Duration
+	metrics      *metrics.Metrics
 }
 
 // NewEvents builds the event service.
-func NewEvents(repo domain.Repository, writer domain.EventWriter, reader domain.EventReader, publisher EventPublisher, maxBatch int, dedupTimeout time.Duration) *Events {
-	return &Events{repo: repo, writer: writer, reader: reader, publisher: publisher, maxBatch: maxBatch, dedupTimeout: dedupTimeout}
+func NewEvents(repo domain.Repository, writer domain.EventWriter, reader domain.EventReader, publisher EventPublisher, maxBatch int, dedupTimeout time.Duration, metric ...*metrics.Metrics) *Events {
+	var m *metrics.Metrics
+	if len(metric) > 0 {
+		m = metric[0]
+	}
+	return &Events{repo: repo, writer: writer, reader: reader, publisher: publisher, maxBatch: maxBatch, dedupTimeout: dedupTimeout, metrics: m}
 }
 
 // Ingest persists an event batch exactly once per batch ID in the common path.
 func (s *Events) Ingest(ctx context.Context, nodeID, batchID string, events []*kurwallv1.NetworkEvent) (bool, error) {
+	started := time.Now()
+	result := "rejected"
+	defer func() { s.metrics.ObserveIngest(result, len(events), time.Since(started)) }()
+
 	if batchID == "" || len(batchID) > 64 {
+		s.metrics.IncIngestError("validation")
 		return false, apperr.Validation("batch_id is required and must be at most 64 characters")
 	}
 	if len(events) > s.maxBatch {
+		s.metrics.IncIngestError("validation")
 		return false, apperr.Validation("batch exceeds the maximum number of events")
 	}
 	if len(events) == 0 {
+		result = "accepted"
 		return false, nil
 	}
 	converted := make([]domain.Event, 0, len(events))
 	for _, raw := range events {
 		ev, err := toDomainEvent(nodeID, raw)
 		if err != nil {
+			s.metrics.IncIngestError("validation")
 			return false, err
 		}
 		converted = append(converted, ev)
@@ -66,17 +80,24 @@ func (s *Events) Ingest(ctx context.Context, nodeID, batchID string, events []*k
 	claim, err := s.repo.ClaimBatch(ctx, nodeID, batchID, time.Now().UTC(), s.dedupTimeout)
 	if err != nil {
 		// PostgreSQL outages must not make the agent discard buffered events.
+		s.metrics.IncIngestError("state_store")
 		return false, apperr.Unavailable("STATE_STORE_UNAVAILABLE", "event state store is unavailable", err)
 	}
 	if claim.Duplicate {
+		result = "duplicate"
 		return true, nil
 	}
 	if !claim.Claimed {
+		result = "in_flight"
 		return false, apperr.Unavailable("BATCH_IN_FLIGHT", "batch is already being processed", nil)
 	}
 	if err := s.writer.InsertBatch(ctx, nodeID, converted); err != nil {
+		s.metrics.IncIngestError("event_store")
 		_ = s.repo.ReleaseBatch(ctx, nodeID, batchID)
 		return false, apperr.Unavailable("EVENT_STORE_UNAVAILABLE", "event storage is temporarily unavailable", err)
+	}
+	for i := range converted {
+		s.metrics.AddIngestEvents(converted[i].Kind, 1)
 	}
 	// Enrich live frames after persistence so history stays the source of truth;
 	// ASN lookup failures only omit the optional fields.
@@ -91,8 +112,10 @@ func (s *Events) Ingest(ctx context.Context, nodeID, batchID string, events []*k
 	}
 	if err := s.repo.CommitBatch(ctx, nodeID, batchID, time.Now().UTC()); err != nil {
 		// The events are persisted; acknowledging avoids duplicate delivery.
+		s.metrics.IncIngestError("commit")
 		zerolog.Ctx(ctx).Error().Err(err).Str("batch_id", batchID).Msg("failed to commit event batch claim")
 	}
+	result = "accepted"
 	return false, nil
 }
 

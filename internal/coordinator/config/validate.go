@@ -37,6 +37,14 @@ func Validate(cfg *Config) error {
 	if err := validateServerName(cfg.Server.GRPCServerName); err != nil {
 		problems = append(problems, "server.grpc_server_name: "+err.Error())
 	}
+	if cfg.Server.MetricsAddr != "" {
+		_, port, err := net.SplitHostPort(cfg.Server.MetricsAddr)
+		if err != nil {
+			problems = append(problems, "server.metrics_addr must be a host:port pair")
+		} else if value, err := strconv.Atoi(port); err != nil || value < 1 || value > 65535 {
+			problems = append(problems, "server.metrics_addr has an invalid port")
+		}
+	}
 	if cfg.Postgres.Host == "" || cfg.Postgres.Database == "" || cfg.Postgres.User == "" {
 		problems = append(problems, "postgres.host, postgres.database and postgres.user are required")
 	}

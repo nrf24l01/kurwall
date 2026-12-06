@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 	"github.com/kurwall/kurwall/internal/platform/apperr"
 	"github.com/pressly/goose/v3"
 
@@ -16,7 +17,24 @@ import (
 
 // Store is the PostgreSQL-backed coordinator repository.
 type Store struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	metrics *metrics.Metrics
+}
+
+// SetMetrics attaches coordinator metrics and the lazy pool stat callback.
+func (s *Store) SetMetrics(m *metrics.Metrics) {
+	s.metrics = m
+	if m == nil {
+		return
+	}
+	m.SetPostgresPoolStats(func() metrics.PoolStat {
+		stat := s.pool.Stat()
+		return metrics.PoolStat{
+			Total: stat.TotalConns(), Idle: stat.IdleConns(),
+			Acquired: stat.AcquiredConns(), Max: stat.MaxConns(),
+		}
+	})
+	m.SetPostgresUp(true)
 }
 
 // Open connects to PostgreSQL and runs embedded Goose migrations.
@@ -66,8 +84,10 @@ func (s *Store) Health(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := s.pool.Ping(ctx); err != nil {
+		s.metrics.SetPostgresUp(false)
 		return apperr.Unavailable("POSTGRES_UNAVAILABLE", "postgres is unavailable", err)
 	}
+	s.metrics.SetPostgresUp(true)
 	return nil
 }
 

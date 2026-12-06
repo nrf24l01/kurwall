@@ -24,6 +24,7 @@ func (s *Store) ClaimBatch(ctx context.Context, nodeID, batchID string, now time
 		return domain.Claim{Claimed: true}, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
+		s.metrics.IncPostgresError("claim")
 		return domain.Claim{}, apperr.Internal("claim event batch", err)
 	}
 
@@ -35,6 +36,7 @@ func (s *Store) ClaimBatch(ctx context.Context, nodeID, batchID string, now time
 		return domain.Claim{}, nil
 	}
 	if err != nil {
+		s.metrics.IncPostgresError("claim")
 		return domain.Claim{}, apperr.Internal("read event batch claim", err)
 	}
 	if committedAt != nil {
@@ -47,6 +49,7 @@ func (s *Store) ClaimBatch(ctx context.Context, nodeID, batchID string, now time
 		WHERE node_id = $1 AND batch_id = $2 AND committed_at IS NULL AND claimed_at < $4`,
 		nodeID, batchID, now, cutoff)
 	if err != nil {
+		s.metrics.IncPostgresError("claim")
 		return domain.Claim{}, apperr.Internal("take over event batch claim", err)
 	}
 	if tag.RowsAffected() == 1 {
@@ -62,6 +65,7 @@ func (s *Store) CommitBatch(ctx context.Context, nodeID, batchID string, now tim
 	_, err := s.pool.Exec(ctx, `UPDATE ingested_batches SET committed_at = $3 WHERE node_id = $1 AND batch_id = $2`,
 		nodeID, batchID, now)
 	if err != nil {
+		s.metrics.IncPostgresError("commit")
 		return apperr.Internal("commit event batch", err)
 	}
 	return nil
@@ -72,6 +76,7 @@ func (s *Store) ReleaseBatch(ctx context.Context, nodeID, batchID string) error 
 	_, err := s.pool.Exec(ctx, `DELETE FROM ingested_batches WHERE node_id = $1 AND batch_id = $2 AND committed_at IS NULL`,
 		nodeID, batchID)
 	if err != nil {
+		s.metrics.IncPostgresError("release")
 		return apperr.Internal("release event batch", err)
 	}
 	return nil

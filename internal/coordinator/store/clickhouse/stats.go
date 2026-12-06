@@ -11,11 +11,14 @@ import (
 )
 
 // Stats aggregates dashboard counters for a time window.
-func (s *Store) Stats(ctx context.Context, from, to time.Time) (domain.Stats, error) {
+func (s *Store) Stats(ctx context.Context, from, to time.Time) (stats domain.Stats, err error) {
+	started := time.Now()
+	defer func() { s.metrics.ObserveClickHouseQuery("stats", time.Since(started), 0, err) }()
+
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
-	stats := domain.Stats{Window: domain.StatsWindow{From: from, To: to}}
+	stats = domain.Stats{Window: domain.StatsWindow{From: from, To: to}}
 	if err := s.conn.QueryRow(ctx, `SELECT count(), countIf(blocked), sum(bytes_in), sum(bytes_out)
 		FROM flows WHERE started_at >= ? AND started_at <= ?`, from, to).
 		Scan(&stats.Flows, &stats.BlockedFlows, &stats.BytesIn, &stats.BytesOut); err != nil {

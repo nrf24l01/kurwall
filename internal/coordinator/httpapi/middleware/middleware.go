@@ -13,6 +13,8 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/kurwall/kurwall/internal/coordinator/auth"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
+	"github.com/kurwall/kurwall/internal/platform/apperr"
 	"github.com/kurwall/kurwall/internal/platform/id"
 	"github.com/kurwall/kurwall/internal/platform/logging"
 )
@@ -35,6 +37,38 @@ func Recover() echo.MiddlewareFunc {
 				}
 			}()
 			return next(c)
+		}
+	}
+}
+
+// Metrics records one HTTP request using the matched Echo route, never the raw
+// path. Unmatched requests aggregate under the "unmatched" route.
+func Metrics(metric *metrics.Metrics) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		if metric == nil {
+			return next
+		}
+		return func(c echo.Context) error {
+			started := time.Now()
+			err := next(c)
+			res := c.Response()
+			status := res.Status
+			if err != nil {
+				if appErr, ok := apperr.As(err); ok {
+					status = appErr.Status
+				} else {
+					var httpErr *echo.HTTPError
+					if errors.As(err, &httpErr) {
+						status = httpErr.Code
+					}
+				}
+			}
+			route := c.Path()
+			if status == http.StatusNotFound || route == "" {
+				route = "unmatched"
+			}
+			metric.ObserveHTTP(route, c.Request().Method, status, time.Since(started))
+			return err
 		}
 	}
 }
@@ -117,7 +151,11 @@ func RequestLog() echo.MiddlewareFunc {
 
 // Auth requires a valid API token or browser session. There is no open mode;
 // an installation without accounts still requires a session.
-func Auth(authenticator Authenticator) echo.MiddlewareFunc {
+func Auth(authenticator Authenticator, metric ...*metrics.Metrics) echo.MiddlewareFunc {
+	var m *metrics.Metrics
+	if len(metric) > 0 {
+		m = metric[0]
+	}
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		if authenticator == nil {
 			return next
@@ -135,12 +173,18 @@ func Auth(authenticator Authenticator) echo.MiddlewareFunc {
 			identity, err := authenticator.Authenticate(req.Context(), bearer, session)
 			if err != nil {
 				if errors.Is(err, auth.ErrUnauthorized) {
+					reason := "invalid"
+					if bearer == "" && session == "" {
+						reason = "missing"
+					}
+					m.IncHTTPAuthFailure(reason)
 					return echo.NewHTTPError(http.StatusUnauthorized, "sign in or provide a valid API token")
 				}
 				return echo.NewHTTPError(http.StatusServiceUnavailable, "authentication is temporarily unavailable")
 			}
 			if isMutating(req.Method) && identity.Kind == auth.KindSession {
 				if !authenticator.CheckCSRF(identity, req.Header.Get(auth.CSRFHeader)) {
+					m.IncHTTPAuthFailure("csrf")
 					return echo.NewHTTPError(http.StatusForbidden, "invalid CSRF token")
 				}
 			}
@@ -161,11 +205,16 @@ func isMutating(method string) bool {
 }
 
 // RequireAdmin restricts a route to administrators.
-func RequireAdmin() echo.MiddlewareFunc {
+func RequireAdmin(metric ...*metrics.Metrics) echo.MiddlewareFunc {
+	var m *metrics.Metrics
+	if len(metric) > 0 {
+		m = metric[0]
+	}
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			identity, ok := auth.IdentityFrom(c.Request().Context())
 			if !ok || !identity.IsAdmin() {
+				m.IncHTTPAuthFailure("forbidden")
 				return echo.NewHTTPError(http.StatusForbidden, "administrator role required")
 			}
 			return next(c)

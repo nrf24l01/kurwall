@@ -12,6 +12,7 @@ import (
 
 	asnresolver "github.com/kurwall/kurwall/internal/coordinator/asn"
 	"github.com/kurwall/kurwall/internal/coordinator/domain"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 )
 
 // ASNSettings controls cache freshness and background retries.
@@ -34,11 +35,16 @@ type ASN struct {
 	logger   zerolog.Logger
 	settings ASNSettings
 	group    singleflight.Group
+	metrics  *metrics.Metrics
 }
 
 // NewASN builds the ASN cache service.
-func NewASN(repo domain.Repository, resolver *asnresolver.Resolver, catalog *asnresolver.Catalog, notifier Notifier, logger zerolog.Logger, settings ASNSettings) *ASN {
-	return &ASN{repo: repo, resolver: resolver, catalog: catalog, notifier: notifier, logger: logger, settings: settings}
+func NewASN(repo domain.Repository, resolver *asnresolver.Resolver, catalog *asnresolver.Catalog, notifier Notifier, logger zerolog.Logger, settings ASNSettings, metric ...*metrics.Metrics) *ASN {
+	var m *metrics.Metrics
+	if len(metric) > 0 {
+		m = metric[0]
+	}
+	return &ASN{repo: repo, resolver: resolver, catalog: catalog, notifier: notifier, logger: logger, settings: settings, metrics: m}
 }
 
 // Enabled reports whether outbound ASN resolution is configured.
@@ -46,6 +52,10 @@ func (s *ASN) Enabled() bool { return s.settings.Enabled && s.resolver != nil }
 
 // Ensure returns a fresh cache entry, resolving the ASN when necessary.
 func (s *ASN) Ensure(ctx context.Context, asn int64, force bool) (domain.ASNCache, error) {
+	started := time.Now()
+	outcome := "error"
+	defer func() { s.metrics.ObserveASNLookup(time.Since(started), outcome) }()
+
 	if !s.Enabled() {
 		return domain.ASNCache{}, fmt.Errorf("ASN resolution is disabled")
 	}
@@ -55,6 +65,7 @@ func (s *ASN) Ensure(ctx context.Context, asn int64, force bool) (domain.ASNCach
 	}
 	now := time.Now().UTC()
 	if !force && found && s.fresh(cache, now) {
+		outcome = "cached"
 		return cache, nil
 	}
 
@@ -104,6 +115,7 @@ func (s *ASN) Ensure(ctx context.Context, asn int64, force bool) (domain.ASNCach
 		return cache, err
 	}
 	resolved, _ := value.(domain.ASNCache)
+	outcome = "hit"
 	return resolved, nil
 }
 
@@ -172,10 +184,13 @@ func (s *ASN) refreshCatalog(ctx context.Context) {
 		return
 	}
 	if stats.Count > 0 && stats.UpdatedAt != nil && rangeCount > 0 && time.Since(*stats.UpdatedAt) < s.settings.CatalogTTL {
+		s.metrics.SetASNCatalog(int(rangeCount), int(stats.Count))
+		s.metrics.SetASNCatalogLastSuccess(*stats.UpdatedAt)
 		return
 	}
 	result, err := s.catalog.Load(ctx)
 	if err != nil {
+		s.metrics.IncASNCatalogRefresh("error")
 		s.logger.Warn().Err(err).Msg("ASN catalog refresh failed")
 		return
 	}
@@ -191,9 +206,13 @@ func (s *ASN) refreshCatalog(ctx context.Context) {
 		})
 	}
 	if err := s.repo.ReplaceASNCatalog(ctx, entries, ranges); err != nil {
+		s.metrics.IncASNCatalogRefresh("error")
 		s.logger.Error().Err(err).Msg("failed to replace ASN catalog")
 		return
 	}
+	s.metrics.IncASNCatalogRefresh("ok")
+	s.metrics.SetASNCatalog(len(ranges), len(entries))
+	s.metrics.SetASNCatalogLastSuccess(time.Now().UTC())
 	s.logger.Info().Int("asns", len(entries)).Int("ranges", len(ranges)).Msg("ASN catalog updated")
 }
 

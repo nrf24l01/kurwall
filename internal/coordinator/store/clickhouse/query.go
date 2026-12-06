@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kurwall/kurwall/internal/coordinator/domain"
 	"github.com/kurwall/kurwall/internal/platform/apperr"
@@ -91,7 +92,10 @@ func flowsWhere(q domain.FlowQuery) (*where, error) {
 }
 
 // Flows returns consolidated connection history.
-func (s *Store) Flows(ctx context.Context, q domain.FlowQuery) ([]domain.FlowRecord, uint64, error) {
+func (s *Store) Flows(ctx context.Context, q domain.FlowQuery) (out []domain.FlowRecord, total uint64, err error) {
+	started := time.Now()
+	defer func() { s.metrics.ObserveClickHouseQuery("flows", time.Since(started), len(out), err) }()
+
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -100,7 +104,6 @@ func (s *Store) Flows(ctx context.Context, q domain.FlowQuery) ([]domain.FlowRec
 		return nil, 0, err
 	}
 
-	var total uint64
 	if err := s.conn.QueryRow(ctx, "SELECT count() FROM flows"+w.sql(), w.args...).Scan(&total); err != nil {
 		return nil, 0, apperr.Internal("count flows", err)
 	}
@@ -116,7 +119,7 @@ func (s *Store) Flows(ctx context.Context, q domain.FlowQuery) ([]domain.FlowRec
 	}
 	defer rows.Close()
 
-	out := make([]domain.FlowRecord, 0, limit)
+	out = make([]domain.FlowRecord, 0, limit)
 	for rows.Next() {
 		var f domain.FlowRecord
 		var src, dst net.IP
@@ -168,7 +171,10 @@ func dnsWhere(q domain.DNSQuery) (*where, error) {
 }
 
 // DNS returns DNS request history.
-func (s *Store) DNS(ctx context.Context, q domain.DNSQuery) ([]domain.DNSRecord, uint64, error) {
+func (s *Store) DNS(ctx context.Context, q domain.DNSQuery) (out []domain.DNSRecord, total uint64, err error) {
+	started := time.Now()
+	defer func() { s.metrics.ObserveClickHouseQuery("dns", time.Since(started), len(out), err) }()
+
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -177,7 +183,6 @@ func (s *Store) DNS(ctx context.Context, q domain.DNSQuery) ([]domain.DNSRecord,
 		return nil, 0, err
 	}
 
-	var total uint64
 	if err := s.conn.QueryRow(ctx, "SELECT count() FROM dns_events"+w.sql(), w.args...).Scan(&total); err != nil {
 		return nil, 0, apperr.Internal("count dns events", err)
 	}
@@ -192,7 +197,7 @@ func (s *Store) DNS(ctx context.Context, q domain.DNSQuery) ([]domain.DNSRecord,
 	}
 	defer rows.Close()
 
-	out := make([]domain.DNSRecord, 0, limit)
+	out = make([]domain.DNSRecord, 0, limit)
 	for rows.Next() {
 		var d domain.DNSRecord
 		var client net.IP
@@ -254,7 +259,10 @@ func blocksWhere(q domain.BlockQuery) (*where, error) {
 }
 
 // Blocks returns blocking event history.
-func (s *Store) Blocks(ctx context.Context, q domain.BlockQuery) ([]domain.BlockRecord, uint64, error) {
+func (s *Store) Blocks(ctx context.Context, q domain.BlockQuery) (out []domain.BlockRecord, total uint64, err error) {
+	started := time.Now()
+	defer func() { s.metrics.ObserveClickHouseQuery("blocks", time.Since(started), len(out), err) }()
+
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -263,7 +271,6 @@ func (s *Store) Blocks(ctx context.Context, q domain.BlockQuery) ([]domain.Block
 		return nil, 0, err
 	}
 
-	var total uint64
 	if err := s.conn.QueryRow(ctx, "SELECT count() FROM block_events"+w.sql(), w.args...).Scan(&total); err != nil {
 		return nil, 0, apperr.Internal("count block events", err)
 	}
@@ -278,7 +285,7 @@ func (s *Store) Blocks(ctx context.Context, q domain.BlockQuery) ([]domain.Block
 	}
 	defer rows.Close()
 
-	out := make([]domain.BlockRecord, 0, limit)
+	out = make([]domain.BlockRecord, 0, limit)
 	for rows.Next() {
 		var b domain.BlockRecord
 		var src, dst net.IP
@@ -772,7 +779,10 @@ func buildTrafficCountQuery(q domain.TrafficQuery, includeFlows, includeBlocks b
 }
 
 // Traffic returns allowed connections and blocking decisions in one feed.
-func (s *Store) Traffic(ctx context.Context, q domain.TrafficQuery) ([]domain.TrafficEvent, uint64, error) {
+func (s *Store) Traffic(ctx context.Context, q domain.TrafficQuery) (out []domain.TrafficEvent, total uint64, err error) {
+	started := time.Now()
+	defer func() { s.metrics.ObserveClickHouseQuery("traffic", time.Since(started), len(out), err) }()
+
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -786,7 +796,6 @@ func (s *Store) Traffic(ctx context.Context, q domain.TrafficQuery) ([]domain.Tr
 		return nil, 0, err
 	}
 
-	var total uint64
 	if len(q.Conditions) > 0 {
 		countQuery, countArgs, err := buildTrafficCountQuery(q, includeFlows, includeBlocks)
 		if err != nil {
@@ -821,7 +830,7 @@ func (s *Store) Traffic(ctx context.Context, q domain.TrafficQuery) ([]domain.Tr
 	}
 	defer rows.Close()
 
-	out := make([]domain.TrafficEvent, 0, limit)
+	out = make([]domain.TrafficEvent, 0, limit)
 	for rows.Next() {
 		var e domain.TrafficEvent
 		var src, dst net.IP

@@ -17,6 +17,7 @@ import (
 	"github.com/kurwall/kurwall/internal/coordinator/httpapi/middleware"
 	"github.com/kurwall/kurwall/internal/coordinator/httpapi/response"
 	"github.com/kurwall/kurwall/internal/coordinator/live"
+	"github.com/kurwall/kurwall/internal/coordinator/metrics"
 	"github.com/kurwall/kurwall/internal/coordinator/service"
 )
 
@@ -41,6 +42,7 @@ type Deps struct {
 	AgentCAFile    string
 	Logger         zerolog.Logger
 	DBHealth       func(ctx context.Context) error
+	Metrics        *metrics.Metrics
 }
 
 // New builds the Echo router.
@@ -56,6 +58,7 @@ func New(d Deps) *echo.Echo {
 	}
 
 	e.Use(middleware.Recover())
+	e.Use(middleware.Metrics(d.Metrics))
 	e.Use(middleware.Logger(d.Logger))
 	e.Use(middleware.Trace())
 	e.Use(middleware.RequestLog())
@@ -89,7 +92,7 @@ func New(d Deps) *echo.Echo {
 	e.GET("/agent/*", h.AgentAsset)
 	e.HEAD("/agent/*", h.AgentAsset)
 
-	api := e.Group("/api/v1", middleware.Auth(d.Auth))
+	api := e.Group("/api/v1", middleware.Auth(d.Auth, d.Metrics))
 	api.GET("/auth/me", h.Me)
 	api.POST("/auth/logout", h.Logout)
 
@@ -111,7 +114,7 @@ func New(d Deps) *echo.Echo {
 	api.GET("/asns/countries", h.ListASNCountries)
 	api.GET("/asns/:asn", h.LookupASN)
 
-	admin := api.Group("", middleware.RequireAdmin())
+	admin := api.Group("", middleware.RequireAdmin(d.Metrics))
 	admin.PATCH("/nodes/:id", h.UpdateNode)
 	admin.PUT("/nodes/:id/policies", h.AssignNodePolicies)
 	admin.POST("/policies", h.CreatePolicy)
